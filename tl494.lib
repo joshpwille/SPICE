@@ -1,0 +1,115 @@
+* ------------------------------------------------------------
+* TL494 - ngspice/KiCad-friendly behavioral approximation
+* Author: Joshua Wille
+* Date: March 2026
+*
+* Pin order:
+* 1  = 1INP   (1IN+)
+* 2  = 1INN   (1IN-)
+* 3  = FB     (FEEDBACK)
+* 4  = DTC
+* 5  = CT
+* 6  = RT
+* 7  = GND
+* 8  = C1
+* 9  = E1
+* 10 = E2
+* 11 = C2
+* 12 = VCC
+* 13 = OC     (OUTPUT CTRL)
+* 14 = REF
+* 15 = 2INN   (2IN-)
+* 16 = 2INP   (2IN+)
+*
+* Notes:
+* - Approximate behavioral model, not transistor-exact
+* - Oscillator uses PARAMS: RTVAL and CTVAL
+* - Parallel mode: OC low
+* - Approx push-pull mode: OC tied to REF
+* ------------------------------------------------------------
+
+.subckt TL494 1INP 1INN FB DTC CT RT GND C1 E1 E2 C2 VCC OC REF 2INN 2INP params: RTVAL=12k CTVAL=10n EA_GAIN=0.002 VEAW=0.01 RON_OUT=6 ROFF_OUT=10Meg
+
+* -------------------------
+* High-value bleeders
+* -------------------------
+RFBLEED   FB   GND  100Meg
+RRTBLEED  RT   GND  100Meg
+ROCBLEED  OC   GND  100Meg
+
+* -------------------------
+* 5-V reference regulator
+* Datasheet: ~5 V REF, saturates near input-1 V for low VCC
+* -------------------------
+BREF REF GND V = { min(5, max(0, V(VCC,GND)-1)) }
+RREFLOAD REF GND 100Meg
+
+* -------------------------
+* Internal oscillator
+* Datasheet: f ≈ 1/(RT*CT), CT ramps to ~3 V
+* Here CT is generated behaviorally from RTVAL and CTVAL
+* -------------------------
+BCT CT GND V = { 3 * ( (time / max(RTVAL*CTVAL, 1n)) - floor(time / max(RTVAL*CTVAL, 1n)) ) }
+
+* RT pin is informational / probeable in this model
+BRT RT GND V = { 2.0 }
+
+* -------------------------
+* Error amplifiers
+* Datasheet behavior:
+* - active-high only
+* - outputs OR together onto FEEDBACK/PWM control node
+* - internal ~0.7 mA sink biases FB low for max duty when amps are off
+* This is approximated as two sourcing transconductance blocks + sink.
+* -------------------------
+BEA1 GND FB I = { EA_GAIN * 0.5 * (1 + tanh((V(1INP,1INN)) / VEAW)) }
+BEA2 GND FB I = { EA_GAIN * 0.5 * (1 + tanh((V(2INP,2INN)) / VEAW)) }
+
+* Internal sink current at FEEDBACK
+IFBSINK FB GND DC 0.7m
+
+* Soft clamp to keep FB in a realistic range
+DFBHI FB FB_HI DCLAMP
+VFBHI FB_HI GND DC 3.6
+DFBLO FB_LO FB DCLAMP
+VFBLO FB_LO GND DC 0.45
+
+* -------------------------
+* PWM control law
+* Approximation based on datasheet:
+* - output enabled when ramp > control
+* - DTC has ~0.1 V offset
+* - FEEDBACK control acts with ~0.7 V offset relative to CT ramp
+* -------------------------
+BPWM PWM GND V = {
++ 5
++ * 0.5*(1+tanh(( V(CT,GND) - max( V(DTC,GND)+0.11 , V(FB,GND)-0.7 ) ) / 0.01))
++ * 0.5*(1+tanh(( V(VCC,GND)-6 ) / 0.2))
++ }
+
+* -------------------------
+* Push-pull alternation signal
+* - OC low  -> parallel mode
+* - OC high -> approximate push-pull alternation
+* -------------------------
+BALT ALT GND V = {
++ 5 * 0.5 * (1 + tanh( sin( 3.14159265358979 * time / max(RTVAL*CTVAL, 1n) ) / 0.01 ))
++ }
+
+* Control to each output switch
+BCTRL1 CTRL1 GND V = { if( V(OC,GND) < 2.5, V(PWM,GND), V(PWM,GND)*V(ALT,GND)/5 ) }
+BCTRL2 CTRL2 GND V = { if( V(OC,GND) < 2.5, V(PWM,GND), V(PWM,GND)*(1 - V(ALT,GND)/5) ) }
+
+* -------------------------
+* Output transistors
+* Approximated as bidirectional low-R switches between collector/emitter
+* This reproduces open-collector/open-emitter style behavior reasonably
+* for common-emitter test setups.
+* -------------------------
+SOUT1 C1 E1 CTRL1 GND SWOUT
+SOUT2 C2 E2 CTRL2 GND SWOUT
+
+.model SWOUT SW(Ron={RON_OUT} Roff={ROFF_OUT} Vt=2.5 Vh=0.2)
+.model DCLAMP D(Is=1e-15 N=1)
+
+.ends TL494
