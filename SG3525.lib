@@ -1,0 +1,189 @@
+* ------------------------------------------------------------
+* SG3525A_NG - ngspice/KiCad-friendly behavioral approximation
+* Author: Joshua Wille
+* Date: March 2026
+*
+* Pin order (matches datasheet):
+* 1  = INV   (inverting error amp input)
+* 2  = NI    (noninverting error amp input)
+* 3  = SYN   (sync input)              [placeholder load in v1]
+* 4  = OSC   (oscillator output)
+* 5  = CT    (timing capacitor waveform output)
+* 6  = RT    (timing resistor node)    [informational in v1]
+* 7  = DCH   (discharge pin)           [placeholder in v1]
+* 8  = SS    (soft-start)
+* 9  = CMP   (compensation / PWM control node)
+* 10 = SHD   (shutdown)
+* 11 = OUA   (output A)
+* 12 = GND
+* 13 = VC    (output stage collector supply)
+* 14 = OUB   (output B)
+* 15 = VIN   (chip supply VCC)
+* 16 = VRF   (5.1 V reference output)
+*
+* Notes:
+* - Behavioral approximation, not transistor-exact
+* - Uses params RTVAL and CTVAL for oscillator timing in v1
+* - Output A/B alternate with max ~49% duty each
+* - Soft-start, UVLO, shutdown, and error amp are approximated
+* - SYNC and true external DCH/RT/CT analog timing are simplified in v1
+* ------------------------------------------------------------
+
+.subckt SG3525 INV NI SYN OSC CT RT DCH SS CMP SHD OUA GND VC OUB VIN VRF
++ params:
++ RTVAL=3.6k
++ CTVAL=10n
++ KOSC=0.694
++ VREFVAL=5.1
++ UVLO=7.0
++ UVHYS=0.4
++ EA_GM=2m
++ VEAW=20m
++ ROUT_SRC=2
++ ROUT_SNK=0.2
++ ROFF_SW=10Meg
++ CLKPW=0.5u
+
+* -------------------------
+* Light bleeders / default loads
+* -------------------------
+RINV   INV   GND 100Meg
+RNI    NI    GND 100Meg
+RSYN   SYN   GND 2k
+RRTB   RT    GND 100Meg
+RDCHB  DCH   GND 100Meg
+RSSB   SS    GND 100Meg
+RCMPB  CMP   GND 100Meg
+RSHDB  SHD   GND 100Meg
+RVRFB  VRF   GND 100Meg
+
+* -------------------------
+* Reference regulator
+* Datasheet: nominal 5.1 V reference
+* -------------------------
+BREF VRF GND V = { min(VREFVAL, max(0, V(VIN,GND)-1.5)) }
+
+* -------------------------
+* UVLO / enable
+* Datasheet UVLO typ around 7 V, 6..8 V range
+* -------------------------
+BUOK UOK GND V = { 5 * 0.5 * (1 + tanh((V(VIN,GND)-UVLO)/(UVHYS/2))) }
+
+* -------------------------
+* Shutdown detect
+* Positive shutdown on pin 10
+* -------------------------
+BSHD SDN GND V = { 5 * 0.5 * (1 + tanh((V(SHD,GND)-1.2)/0.05)) }
+
+* -------------------------
+* Soft-start
+* Datasheet: ~50 uA source, ~150 uA sink on shutdown
+* -------------------------
+BSSCHG VRF SS I = { 50u * (V(UOK,GND)/5) * (1 - V(SDN,GND)/5) }
+BSSDIS SS GND I = { 150u * (V(SDN,GND)/5) }
+
+* -------------------------
+* Error amplifier / compensation node
+* A simple bidirectional transconductance approximation.
+* External compensation components may be connected to CMP.
+* -------------------------
+BCMPUP VRF CMP I = { EA_GM * max(0, tanh((V(NI,GND)-V(INV,GND))/VEAW)) }
+BCMPDN CMP GND I = { EA_GM * max(0, tanh((V(INV,GND)-V(NI,GND))/VEAW)) }
+
+* Soft clamps for CMP range
+DCHI CMP CMP_HI DCL
+VCMPHI CMP_HI GND DC 3.6
+DCLO CMP_LO CMP DCL
+VCMPLO CMP_LO GND DC 0.6
+
+* -------------------------
+* Oscillator
+* v1 uses RTVAL*CTVAL params for stable ngspice behavior.
+* Datasheet test point implies f ≈ 1/(0.694*RT*CT) is a good first-pass fit.
+* CT waveform approximated 0.2 V to 3.5 V.
+* -------------------------
+BPH PH GND V = {
++ ((time / max(KOSC*RTVAL*CTVAL, 1n))
++  - floor(time / max(KOSC*RTVAL*CTVAL, 1n)))
++ }
+
+BCTI CTI GND V = { 0.2 + 3.3 * V(PH,GND) }
+BCTBUF CT GND V = { V(CTI,GND) }
+
+* Informational RT pin voltage, similar in spirit to vendor macro
+BRT RT GND V = { 3.64 * (V(UOK,GND)/5) }
+
+* Narrow oscillator clock pulse
+BOSC OSC GND V = {
++ 3.3
++ * if( V(PH,GND) < min(CLKPW / max(KOSC*RTVAL*CTVAL,1n), 0.25), 1, 0 )
++ * (V(UOK,GND)/5)
++ }
+
+* Placeholder discharge activity node for probing
+BDCHCTL DCHCTL GND V = {
++ 5 * if( V(PH,GND) > 0.95, 1, 0 ) * (V(UOK,GND)/5)
++ }
+SDCH DCH GND DCHCTL GND SWDISC
+
+* -------------------------
+* PWM control
+*
+* Datasheet PWM comparator thresholds:
+* ~0.9 V -> zero duty
+* ~3.3..3.6 V -> max duty
+*
+* Soft-start limits duty by limiting the effective control voltage.
+* v1 uses: VCTL = min(CMP, SS + 0.6), clamped 0.9..3.3
+* -------------------------
+BVCTL VCTL GND V = {
++ min(3.3,
++ max(0.9,
++ min(V(CMP,GND), V(SS,GND)+0.6)))
++ }
+
+BDUT DUT GND V = {
++ min(0.49,
++ max(0,
++ (V(VCTL,GND)-0.9)/(3.3-0.9)))
++ }
+
+* Raw PWM high for the first DUT fraction of each oscillator cycle
+BPWRAW PWRAW GND V = {
++ 5
++ * if(V(PH,GND) < V(DUT,GND), 1, 0)
++ * (V(UOK,GND)/5)
++ * (1 - V(SDN,GND)/5)
++ }
+
+* -------------------------
+* Alternating outputs via internal toggle approximation
+* Each output active on alternate oscillator cycles
+* -------------------------
+BALT ALT GND V = {
++ 5 * 0.5 * (1 + tanh(sin(3.14159265358979 * time / max(KOSC*RTVAL*CTVAL,1n))/0.01))
++ }
+
+BCTLA CTLA GND V = { if(V(ALT,GND) > 2.5, V(PWRAW,GND), 0) }
+BCTLB CTLB GND V = { if(V(ALT,GND) < 2.5, V(PWRAW,GND), 0) }
+
+BNCTLA NCTLA GND V = { 5 - V(CTLA,GND) }
+BNCTLB NCTLB GND V = { 5 - V(CTLB,GND) }
+
+* -------------------------
+* Totem-pole outputs
+* Off-state is low, matching SG3525A polarity note
+* Outputs switch between VC and GND.
+* -------------------------
+SHA OUA VC  CTLA  GND SWSRC
+SLA OUA GND NCTLA GND SWSNK
+
+SHB OUB VC  CTLB  GND SWSRC
+SLB OUB GND NCTLB GND SWSNK
+
+.model SWSRC SW(Ron={ROUT_SRC} Roff={ROFF_SW} Vt=2.5 Vh=0.2)
+.model SWSNK SW(Ron={ROUT_SNK} Roff={ROFF_SW} Vt=2.5 Vh=0.2)
+.model SWDISC SW(Ron=5 Roff=10Meg Vt=2.5 Vh=0.2)
+.model DCL D(Is=1e-15 N=1)
+
+.ends SG3525A_NG
